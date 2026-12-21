@@ -1225,6 +1225,7 @@ export interface ProjectionStoreV2Shape {
       readonly type: string;
       readonly status: string;
       readonly at: number;
+      readonly progressAt: number | null;
       readonly error?: string;
     } | null,
     ProjectionStoreV2Error
@@ -9422,9 +9423,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         readonly type: string;
         readonly status: string;
         readonly updated_at: string;
+        readonly progress_at: string | null;
         readonly error: string | null;
       }>`
         SELECT type, status, updated_at,
+          MAX(updated_at) FILTER (WHERE type NOT IN ('error', 'system_notice')) OVER () AS progress_at,
           CASE type
             WHEN 'error' THEN json_extract(payload_json, '$.failure.message')
             WHEN 'system_notice' THEN json_extract(payload_json, '$.message')
@@ -9450,6 +9453,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         type: row.type,
         status: row.status,
         at: Date.parse(row.updated_at),
+        progressAt: row.progress_at === null ? null : Date.parse(row.progress_at),
         ...(row.error === null ? {} : { error: row.error }),
       };
     });

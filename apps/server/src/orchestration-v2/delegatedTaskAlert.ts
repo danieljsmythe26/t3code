@@ -10,6 +10,7 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
+import * as Hash from "effect/Hash";
 
 import type { OrchestratorV2 } from "./Orchestrator.ts";
 import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
@@ -50,8 +51,13 @@ const readActivity = Effect.fnUntraced(function* (
   const at = sessionFailed ? DateTime.toEpochMillis(session.updatedAt) : lastAt;
   const error = sessionFailed ? (session.lastError ?? "Provider session failed") : last?.error;
   const when = DateTime.formatIso(DateTime.makeUnsafe(at));
-  const kind = error === undefined ? "quiet" : "error";
-  const alertKey = `${taskId}:${kind}:${run.id}:${at}`;
+  // Providers can refresh an error timestamp while it waits in the parent's queue.
+  // Only a changed error or intervening progress starts a new error episode.
+  const episode =
+    error === undefined
+      ? `quiet:${at}`
+      : `error:${last?.progressAt ?? "launch"}:${Hash.string(error)}`;
+  const alertKey = `${taskId}:${run.id}:${episode}`;
   const remaining = error === undefined ? at + quietMs - (yield* Clock.currentTimeMillis) : 0;
   const activity =
     last === null
@@ -98,6 +104,7 @@ export const makeTaskAlerts = Effect.fnUntraced(function* (
   store: ProjectionStoreV2Shape,
 ) {
   const timers = yield* FiberMap.make<ThreadId>();
+  const awaitingProgress = new Set<ThreadId>();
   const check = Effect.fn("DelegatedTaskAlerts.check")(
     function* (childId: ThreadId) {
       // Read the latest persisted progress at the deadline instead of resetting a timer per token.
@@ -124,6 +131,7 @@ export const makeTaskAlerts = Effect.fnUntraced(function* (
           !eligible(task)
         )
           return;
+        awaitingProgress.add(childId);
         const label = reportLabel(task.title ?? undefined);
         yield* engine.dispatch({
           type: "message.dispatch",
@@ -156,9 +164,12 @@ export const makeTaskAlerts = Effect.fnUntraced(function* (
     if (event.type === "subagent.updated") {
       const task = event.payload;
       if (task.origin !== "app_owned" || task.childThreadId === null) return Effect.void;
+      awaitingProgress.delete(task.childThreadId);
       return eligible(task) ? arm(task.childThreadId) : FiberMap.remove(timers, task.childThreadId);
     }
     if (
+      ((event.type === "turn-item.updated" || event.type === "provider-session.updated") &&
+        awaitingProgress.delete(event.threadId)) ||
       (event.type === "provider-session.updated" && event.payload.status === "error") ||
       (event.type === "turn-item.updated" &&
         (event.payload.type === "error" ||

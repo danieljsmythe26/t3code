@@ -1376,6 +1376,25 @@ it.effect.each(["silent", "progress", "error", "approval", "finished", "session"
             },
           ],
         });
+        yield* TestClock.adjust(1);
+        assert.lengthOf(yield* notices, 1);
+        const refreshed = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              ...base,
+              id: EventId.make("event:session-refresh"),
+              occurredAt: refreshed,
+              type: "provider-session.updated",
+              payload: {
+                ...session,
+                updatedAt: refreshed,
+                status: "error",
+                lastError: "Provider failed to start",
+              },
+            },
+          ],
+        });
       } else if (scenario === "approval") {
         yield* sink.write({
           events: [
@@ -1541,7 +1560,11 @@ it.effect.each(["quiet", "error"] as const)(
       else yield* update(10, "First limit");
       assert.equal((yield* alerts)[0]?.status, "queued");
       yield* update(11);
-      if (kind === "error") yield* update(12, "Second limit");
+      if (kind === "error") {
+        yield* update(12, "Second limit");
+        yield* update(13, "Second limit");
+        assert.lengthOf(yield* alerts, 2);
+      }
       const now = yield* DateTime.now;
       yield* projections.apply({
         id: EventId.make("event:parent-finished"),
@@ -1563,6 +1586,12 @@ it.effect.each(["quiet", "error"] as const)(
       assert.equal(delivered[0]?.status, "cancelled");
       if (kind === "quiet") {
         assert.lengthOf(delivered, 1);
+        yield* TestClock.adjust("4 minutes");
+        assert.lengthOf(yield* alerts, 1);
+        yield* TestClock.adjust("1 minute");
+        assert.include((yield* alerts)[1]?.text ?? "", "command execution");
+        yield* TestClock.adjust("10 minutes");
+        assert.lengthOf(yield* alerts, 2);
         return;
       }
       assert.lengthOf(delivered, 2);
