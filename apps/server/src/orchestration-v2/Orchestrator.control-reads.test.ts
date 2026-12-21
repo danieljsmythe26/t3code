@@ -1476,60 +1476,99 @@ it.effect.each(["silent", "progress", "error", "approval", "finished", "session"
     }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layerTest)))),
 );
 
-it.effect("withdraws a queued quiet alert when the delegate resumes work", () =>
-  Effect.gen(function* () {
-    const { projections, reactor, orchestrator, parentThreadId, parentRun, task, childRun } =
-      yield* delegateForWake;
-    yield* reactor.start();
-    yield* TestClock.adjust("5 minutes");
-    const alerts = projections
-      .getThreadRecords(parentThreadId, ["runs"])
-      .pipe(
-        Effect.map(({ runs }) =>
-          runs.find((run) => run.userMessageId.startsWith("message:delegated-task-alert:")),
+it.effect.each(["quiet", "error"] as const)(
+  "withdraws stale queued alerts and delivers any replacement once (%s)",
+  (kind) =>
+    Effect.gen(function* () {
+      const { projections, reactor, orchestrator, parentThreadId, parentRun, task, childRun } =
+        yield* delegateForWake;
+      const sink = yield* EventSink.EventSinkV2;
+      const childId = task.childThreadId!;
+      yield* reactor.start();
+      const update = Effect.fnUntraced(function* (ordinal: number, error?: string) {
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:child-${ordinal}`),
+              threadId: childId,
+              runId: childRun.id,
+              occurredAt: now,
+              type: "turn-item.updated",
+              payload: {
+                id: TurnItemId.make(`item:child-${ordinal}`),
+                threadId: childId,
+                runId: childRun.id,
+                nodeId: childRun.rootNodeId,
+                providerThreadId: childRun.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal,
+                title: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                status: "running",
+                ...(error === undefined
+                  ? { type: "command_execution" as const, input: "run checks" }
+                  : {
+                      type: "error" as const,
+                      failure: {
+                        class: "usage_limit" as const,
+                        message: error,
+                        code: null,
+                        retryable: true,
+                      },
+                    }),
+              },
+            },
+          ],
+        });
+        yield* TestClock.adjust(1);
+      });
+      const alerts = projections.getThreadRecords(parentThreadId, ["runs", "messages"]).pipe(
+        Effect.map(({ runs, messages }) =>
+          runs
+            .filter((run) => run.userMessageId.startsWith("message:delegated-task-alert:"))
+            .map((run) => ({
+              status: run.status,
+              text: messages.find((message) => message.id === run.userMessageId)?.text,
+            })),
         ),
       );
-    assert.equal((yield* alerts)?.status, "queued");
-    const now = yield* DateTime.now;
-    yield* projections.apply({
-      id: EventId.make("progress:resumed"),
-      type: "turn-item.updated",
-      threadId: task.childThreadId!,
-      runId: childRun.id,
-      occurredAt: now,
-      payload: {
-        id: TurnItemId.make("item:command"),
-        type: "command_execution",
-        input: "run checks",
-        threadId: task.childThreadId!,
-        runId: childRun.id,
-        nodeId: childRun.rootNodeId,
-        providerThreadId: childRun.providerThreadId,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 12,
-        title: null,
-        startedAt: now,
-        completedAt: null,
-        updatedAt: now,
-        status: "running",
-      },
-    });
-    yield* projections.apply({
-      id: EventId.make("progress:parent-finished"),
-      type: "run.updated",
-      threadId: parentThreadId,
-      occurredAt: now,
-      payload: { ...parentRun, status: "completed", completedAt: now },
-    });
-    yield* orchestrator.dispatch({
-      type: "queue.resume",
-      commandId: CommandId.make("resume-progress-parent"),
-      threadId: parentThreadId,
-    });
-    assert.equal((yield* alerts)?.status, "cancelled");
-  }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layerTest)))),
+      if (kind === "quiet") yield* TestClock.adjust("5 minutes");
+      else yield* update(10, "First limit");
+      assert.equal((yield* alerts)[0]?.status, "queued");
+      yield* update(11);
+      if (kind === "error") yield* update(12, "Second limit");
+      const now = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make("event:parent-finished"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        occurredAt: now,
+        payload: { ...parentRun, status: "completed", completedAt: now },
+      });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-error-parent"),
+        threadId: parentThreadId,
+      });
+      if (kind === "error") {
+        yield* reactor.start();
+        yield* TestClock.adjust("10 minutes");
+      }
+      const delivered = yield* alerts;
+      assert.equal(delivered[0]?.status, "cancelled");
+      if (kind === "quiet") {
+        assert.lengthOf(delivered, 1);
+        return;
+      }
+      assert.lengthOf(delivered, 2);
+      assert.include(["preparing", "starting", "running"], delivered[1]!.status);
+      assert.include(delivered[1]?.text ?? "", "Second limit");
+    }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layerTest)))),
 );
 
 it.effect("wakes the parent once when its delegated task asks a question", () =>

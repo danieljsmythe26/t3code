@@ -51,6 +51,7 @@ const readActivity = Effect.fnUntraced(function* (
   const error = sessionFailed ? (session.lastError ?? "Provider session failed") : last?.error;
   const when = DateTime.formatIso(DateTime.makeUnsafe(at));
   const kind = error === undefined ? "quiet" : "error";
+  const alertKey = `${taskId}:${kind}:${run.id}:${at}`;
   const remaining = error === undefined ? at + quietMs - (yield* Clock.currentTimeMillis) : 0;
   const activity =
     last === null
@@ -60,8 +61,8 @@ const readActivity = Effect.fnUntraced(function* (
     taskId,
     parentId,
     remaining,
-    messageId: MessageId.make(`${alertPrefix}${taskId}:${kind}:${run.id}:${at}`),
-    commandId: CommandId.make(`server:delegated-task-alert:${taskId}:${kind}`),
+    messageId: MessageId.make(`${alertPrefix}${alertKey}`),
+    commandId: CommandId.make(`server:delegated-task-alert:${alertKey}`),
     detail:
       error === undefined
         ? `has had no visible progress for at least 5 minutes. ${activity} at ${when}. The task may still be working or waiting.`
