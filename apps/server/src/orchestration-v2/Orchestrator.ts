@@ -242,6 +242,7 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
+import { alertPrefix, staleTaskAlert } from "./delegatedTaskAlert.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -2822,7 +2823,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ]);
   });
 
-  const isStaleQuestionWake = Effect.fn("Orchestrator.isStaleQuestionWake")(function* (
+  const isStaleDelegatedWake = Effect.fn("Orchestrator.isStaleDelegatedWake")(function* (
     projection: Pick<OrchestrationV2ThreadProjection, "thread" | "subagents">,
     messageId: MessageId,
     notification: OrchestrationV2ThreadProjection["messages"][number]["notification"],
@@ -2844,6 +2845,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (["completed", "failed", "cancelled", "interrupted"].includes(task.status)) return true;
     // The linked task's follower withdraws its wake when the request closes there.
     if (childThreadId === null) return task.remoteChild === undefined;
+    if (messageId.startsWith(alertPrefix)) {
+      return yield* staleTaskAlert(projectionStore, childThreadId, messageId).pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+        ),
+      );
+    }
     const child = yield* projectionStore
       .getThreadRecords(childThreadId, ["runtimeRequests"])
       .pipe(
@@ -2859,7 +2867,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
-  const cancelStaleQuestionWakes = Effect.fn("Orchestrator.cancelStaleQuestionWakes")(function* (
+  const cancelStaleDelegatedWakes = Effect.fn("Orchestrator.cancelStaleDelegatedWakes")(function* (
     projection: OrchestrationV2ThreadProjection,
   ) {
     const events = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
@@ -2868,7 +2876,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
       if (
         message === undefined ||
-        !(yield* isStaleQuestionWake(projection, message.id, message.notification).pipe(
+        !(yield* isStaleDelegatedWake(projection, message.id, message.notification).pipe(
           // A child thread read must not fail the parent's unrelated next queued run.
           Effect.catchTags({
             OrchestratorProjectionError: (cause) =>
@@ -2949,7 +2957,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
 
-      if (yield* cancelStaleQuestionWakes(projection)) {
+      if (yield* cancelStaleDelegatedWakes(projection)) {
         projection = yield* readCommandProjection(threadId, recentRuns);
       }
       const deferred = rewindStarts.get(threadId);
@@ -8622,7 +8630,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
     }
-    if (yield* isStaleQuestionWake(projection, command.messageId, command.notification)) {
+    if (yield* isStaleDelegatedWake(projection, command.messageId, command.notification)) {
       yield* emit(
         events,
         command,

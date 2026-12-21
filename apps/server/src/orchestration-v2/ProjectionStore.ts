@@ -1217,6 +1217,19 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     runId: RunId,
   ) => Effect.Effect<OrchestrationV2ConversationMessage | undefined, ProjectionStoreV2Error>;
+  readonly getRunActivity: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<
+    {
+      readonly type: string;
+      readonly status: string;
+      readonly at: number;
+      readonly progressAt: number | null;
+      readonly error?: string;
+    } | null,
+    ProjectionStoreV2Error
+  >;
   readonly getRun: (
     threadId: ThreadId,
     runId: RunId,
@@ -9403,6 +9416,48 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const getRunActivity: ProjectionStoreV2Shape["getRunActivity"] = Effect.fn(
+      "ProjectionStore.getRunActivity",
+    )(function* (threadId, runId) {
+      const [row] = yield* sql<{
+        readonly type: string;
+        readonly status: string;
+        readonly updated_at: string;
+        readonly progress_at: string | null;
+        readonly error: string | null;
+      }>`
+        SELECT type, status, updated_at,
+          MAX(updated_at) FILTER (WHERE type NOT IN ('error', 'system_notice')) OVER () AS progress_at,
+          CASE type
+            WHEN 'error' THEN json_extract(payload_json, '$.failure.message')
+            WHEN 'system_notice' THEN json_extract(payload_json, '$.message')
+          END AS error
+        FROM orchestration_v2_projection_turn_items
+          INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
+        WHERE thread_id = ${threadId} AND run_id = ${runId}
+          AND (
+            type IN ('command_execution', 'dynamic_tool', 'file_change', 'file_search',
+                     'web_search', 'subagent', 'proposed_plan', 'todo_list', 'compaction')
+            OR (type IN ('assistant_message', 'reasoning') AND (
+              trim(json_extract(payload_json, '$.text'), ${JAVASCRIPT_TRIM_WHITESPACE}) <> ''
+              OR json_array_length(payload_json, '$.attachments') > 0
+            ))
+            OR (type = 'error' AND status IN ('failed', 'running'))
+            OR (type = 'system_notice' AND json_extract(payload_json, '$.level') = 'error')
+          )
+        ORDER BY updated_at DESC, ordinal DESC, turn_item_id DESC
+        LIMIT 1
+      `.pipe(Effect.mapError(controlReadError(threadId)));
+      if (row === undefined) return null;
+      return {
+        type: row.type,
+        status: row.status,
+        at: Date.parse(row.updated_at),
+        progressAt: row.progress_at === null ? null : Date.parse(row.progress_at),
+        ...(row.error === null ? {} : { error: row.error }),
+      };
+    });
+
     const getRun: ProjectionStoreV2Shape["getRun"] = (threadId, runId) =>
       sql
         .withTransaction(
@@ -14204,6 +14259,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getCheckpointRollbackContext: readOnReader(getCheckpointRollbackContext),
       getRunMessage: readOnReader(getRunMessage),
       getDelegatedChildControls: readOnReader(getDelegatedChildControls),
+      getRunActivity: readOnReader(getRunActivity),
       getRun: readOnReader(getRun),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),

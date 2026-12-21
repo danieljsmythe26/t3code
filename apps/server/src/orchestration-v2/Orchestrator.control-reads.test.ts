@@ -1275,54 +1275,335 @@ it.effect("settles only the stopped run's background work, once", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+const delegateForWake = Effect.gen(function* () {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+  const parentThreadId = ThreadId.make("thread:question-parent");
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make("create-question-parent"),
+    threadId: parentThreadId,
+    projectId: ProjectId.make("project:question"),
+    title: "Parent",
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make("start-question-parent"),
+    threadId: parentThreadId,
+    messageId: MessageId.make("message:question-parent"),
+    text: "Delegate the research",
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "web",
+  });
+  const parentRun = (yield* projections.getThreadProjection(parentThreadId)).runs[0]!;
+  yield* orchestrator.dispatch({
+    type: "delegated_task.request",
+    commandId: CommandId.make("delegate-question-task"),
+    parentThreadId,
+    parentRunId: parentRun.id,
+    parentNodeId: parentRun.rootNodeId!,
+    task: "Research the sources",
+    completionWake: "settled_only",
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  const task = (yield* projections.getThreadProjection(parentThreadId)).subagents[0]!;
+  const childRun = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"])).runs[0]!;
+  return { orchestrator, projections, reactor, parentThreadId, parentRun, task, childRun };
+});
+
+it.effect.each(["silent", "progress", "error", "approval", "finished", "session"] as const)(
+  "reports delegated task activity once (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+      if (scenario !== "silent") yield* reactor.start();
+      const { projections, parentThreadId, task, childRun } = yield* delegateForWake;
+      const sink = yield* EventSink.EventSinkV2;
+      const childId = task.childThreadId!;
+      const notices = projections
+        .getThreadRecords(parentThreadId, ["messages"])
+        .pipe(
+          Effect.map(({ messages }) =>
+            messages.filter((m) => m.notification?.source.kind === "delegated_task"),
+          ),
+        );
+      yield* TestClock.adjust("4 minutes");
+      if (scenario === "silent") yield* reactor.start();
+      const now = yield* DateTime.now;
+      const base = {
+        id: EventId.make("event:child-activity"),
+        threadId: childId,
+        runId: childRun.id,
+        occurredAt: now,
+      };
+      if (scenario === "session") {
+        const session = {
+          id: ProviderSessionId.make("session:failed"),
+          providerInstanceId: childRun.providerInstanceId,
+          driver: ProviderDriverKind.make("codex"),
+          cwd: "/test",
+          model: null,
+          capabilities: CodexProviderCapabilities,
+          createdAt: now,
+          updatedAt: now,
+        };
+        yield* sink.write({
+          events: [
+            {
+              ...base,
+              id: EventId.make("event:session-attach"),
+              type: "provider-session.attached",
+              payload: { ...session, status: "starting", lastError: null },
+            },
+            {
+              ...base,
+              type: "provider-session.updated",
+              payload: { ...session, status: "error", lastError: "Provider failed to start" },
+            },
+          ],
+        });
+        yield* TestClock.adjust(1);
+        assert.lengthOf(yield* notices, 1);
+        const refreshed = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              ...base,
+              id: EventId.make("event:session-refresh"),
+              occurredAt: refreshed,
+              type: "provider-session.updated",
+              payload: {
+                ...session,
+                updatedAt: refreshed,
+                status: "error",
+                lastError: "Provider failed to start",
+              },
+            },
+          ],
+        });
+      } else if (scenario === "approval") {
+        yield* sink.write({
+          events: [
+            {
+              ...base,
+              type: "runtime-request.updated",
+              payload: {
+                id: RuntimeRequestId.make("request:approval"),
+                nodeId: childRun.rootNodeId!,
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "command",
+                status: "pending",
+                responseCapability: {
+                  type: "live",
+                  providerSessionId: ProviderSessionId.make("session:approval"),
+                },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+          ],
+        });
+      } else if (scenario === "finished") {
+        yield* sink.write({
+          events: [
+            {
+              ...base,
+              type: "run.updated",
+              payload: { ...childRun, status: "completed", completedAt: now },
+            },
+          ],
+        });
+      } else {
+        yield* sink.write({
+          events: [
+            {
+              ...base,
+              type: "turn-item.updated",
+              payload: {
+                id: TurnItemId.make("item:child-activity"),
+                threadId: childId,
+                runId: childRun.id,
+                nodeId: childRun.rootNodeId,
+                providerThreadId: childRun.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 10,
+                title: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                status: "running",
+                ...(scenario === "error"
+                  ? {
+                      type: "error" as const,
+                      failure: {
+                        class: "usage_limit" as const,
+                        message: "Provider quota exhausted",
+                        code: null,
+                        retryable: true,
+                      },
+                    }
+                  : {
+                      type: "reasoning" as const,
+                      text: scenario === "progress" ? "private content" : " ",
+                      streaming: true,
+                    }),
+              },
+            },
+          ],
+        });
+      }
+      yield* TestClock.adjust(1);
+      if (scenario === "error")
+        assert.include((yield* notices)[0]?.text ?? "", "Provider quota exhausted");
+      else if (scenario === "session")
+        assert.include((yield* notices)[0]?.text ?? "", "Provider failed to start");
+      else assert.lengthOf(yield* notices, 0);
+      yield* TestClock.adjust(59_999);
+      if (scenario === "silent")
+        assert.include((yield* notices)[0]?.text ?? "", "No provider output");
+      if (scenario === "progress") {
+        assert.lengthOf(yield* notices, 0);
+        yield* TestClock.adjust("4 minutes");
+        const message = (yield* notices)[0]?.text ?? "";
+        assert.include(message, "reasoning");
+        assert.notInclude(message, "private content");
+      }
+      yield* reactor.start();
+      yield* TestClock.adjust("10 minutes");
+      assert.lengthOf(yield* notices, scenario === "approval" || scenario === "finished" ? 0 : 1);
+      const updated = (yield* projections.getThreadRecords(parentThreadId, ["subagents"]))
+        .subagents[0]!;
+      if (scenario === "finished") assert.equal(updated.status, "completed");
+      else assert.isNull(updated.result);
+    }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layerTest)))),
+);
+
+it.effect.each(["quiet", "error"] as const)(
+  "withdraws stale queued alerts and delivers any replacement once (%s)",
+  (kind) =>
+    Effect.gen(function* () {
+      const { projections, reactor, orchestrator, parentThreadId, parentRun, task, childRun } =
+        yield* delegateForWake;
+      const sink = yield* EventSink.EventSinkV2;
+      const childId = task.childThreadId!;
+      yield* reactor.start();
+      const update = Effect.fnUntraced(function* (ordinal: number, error?: string) {
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:child-${ordinal}`),
+              threadId: childId,
+              runId: childRun.id,
+              occurredAt: now,
+              type: "turn-item.updated",
+              payload: {
+                id: TurnItemId.make(`item:child-${ordinal}`),
+                threadId: childId,
+                runId: childRun.id,
+                nodeId: childRun.rootNodeId,
+                providerThreadId: childRun.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal,
+                title: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                status: "running",
+                ...(error === undefined
+                  ? { type: "command_execution" as const, input: "run checks" }
+                  : {
+                      type: "error" as const,
+                      failure: {
+                        class: "usage_limit" as const,
+                        message: error,
+                        code: null,
+                        retryable: true,
+                      },
+                    }),
+              },
+            },
+          ],
+        });
+        yield* TestClock.adjust(1);
+      });
+      const alerts = projections.getThreadRecords(parentThreadId, ["runs", "messages"]).pipe(
+        Effect.map(({ runs, messages }) =>
+          runs
+            .filter((run) => run.userMessageId.startsWith("message:delegated-task-alert:"))
+            .map((run) => ({
+              status: run.status,
+              text: messages.find((message) => message.id === run.userMessageId)?.text,
+            })),
+        ),
+      );
+      if (kind === "quiet") yield* TestClock.adjust("5 minutes");
+      else yield* update(10, "First limit");
+      assert.equal((yield* alerts)[0]?.status, "queued");
+      yield* update(11);
+      if (kind === "error") {
+        yield* update(12, "Second limit");
+        yield* update(13, "Second limit");
+        assert.lengthOf(yield* alerts, 2);
+      }
+      const now = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make("event:parent-finished"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        occurredAt: now,
+        payload: { ...parentRun, status: "completed", completedAt: now },
+      });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-error-parent"),
+        threadId: parentThreadId,
+      });
+      if (kind === "error") {
+        yield* reactor.start();
+        yield* TestClock.adjust("10 minutes");
+      }
+      const delivered = yield* alerts;
+      assert.equal(delivered[0]?.status, "cancelled");
+      if (kind === "quiet") {
+        assert.lengthOf(delivered, 1);
+        yield* TestClock.adjust("4 minutes");
+        assert.lengthOf(yield* alerts, 1);
+        yield* TestClock.adjust("1 minute");
+        assert.include((yield* alerts)[1]?.text ?? "", "command execution");
+        yield* TestClock.adjust("10 minutes");
+        assert.lengthOf(yield* alerts, 2);
+        return;
+      }
+      assert.lengthOf(delivered, 2);
+      assert.include(["preparing", "starting", "running"], delivered[1]!.status);
+      assert.include(delivered[1]?.text ?? "", "Second limit");
+    }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layerTest)))),
+);
+
 it.effect("wakes the parent once when its delegated task asks a question", () =>
   Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
-    const parentThreadId = ThreadId.make("thread:question-parent");
-    yield* orchestrator.dispatch({
-      type: "thread.create",
-      commandId: CommandId.make("create-question-parent"),
-      threadId: parentThreadId,
-      projectId: ProjectId.make("project:question"),
-      title: "Parent",
-      modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      createdBy: "user",
-      creationSource: "web",
-    });
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("start-question-parent"),
-      threadId: parentThreadId,
-      messageId: MessageId.make("message:question-parent"),
-      text: "Delegate the research",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    const parentRun = (yield* projections.getThreadProjection(parentThreadId)).runs[0]!;
-    yield* orchestrator.dispatch({
-      type: "delegated_task.request",
-      commandId: CommandId.make("delegate-question-task"),
-      parentThreadId,
-      parentRunId: parentRun.id,
-      parentNodeId: parentRun.rootNodeId!,
-      task: "Research the sources",
-      completionWake: "settled_only",
-      modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      createdBy: "agent",
-      creationSource: "mcp",
-    });
-    const task = (yield* projections.getThreadProjection(parentThreadId)).subagents[0]!;
-    const childRun = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"])).runs[0]!;
+    const { orchestrator, projections, reactor, parentThreadId, parentRun, task, childRun } =
+      yield* delegateForWake;
     const now = yield* DateTime.now;
     const requestEvent = (
       eventId: string,

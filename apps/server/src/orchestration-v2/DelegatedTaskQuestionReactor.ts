@@ -16,6 +16,7 @@ import * as Stream from "effect/Stream";
 import { reportLabel } from "@t3tools/provider-core/server/notification";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
+import { makeTaskAlerts } from "./delegatedTaskAlert.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -254,10 +255,12 @@ const make = Effect.gen(function* () {
   const start: DelegatedTaskQuestionReactor["Service"]["start"] = Effect.fn(
     "DelegatedTaskQuestionReactor.start",
   )(function* () {
+    const alerts = yield* makeTaskAlerts(engine, projections);
     const parentReactions = yield* KeyedLock.makeRunner<ThreadId>();
     yield* forkParked(
-      Stream.runForEach(engine.streamReactorEvents("lifecycle"), (event) =>
-        parentOf(event).pipe(
+      Stream.runForEach(engine.streamReactorEvents("withTurnItems"), (event) =>
+        alerts.handle(event).pipe(
+          Effect.andThen(parentOf(event)),
           Effect.flatMap((parentThreadId) =>
             parentThreadId === null
               ? Effect.void
@@ -276,6 +279,7 @@ const make = Effect.gen(function* () {
         ),
       ),
     );
+    yield* forkParked(alerts.recover);
   });
 
   return { start, handle } satisfies DelegatedTaskQuestionReactor["Service"];
